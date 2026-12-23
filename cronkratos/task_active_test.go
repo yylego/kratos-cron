@@ -62,7 +62,7 @@ func TestActiveRunsAndStopReport(t *testing.T) {
 		entered <- struct{}{}
 		<-ctx.Done()
 		time.Sleep(awaitReportDuration + 300*time.Millisecond)
-	}, DoOnStartup(), WithName("slow-task"))
+	}, WithOnStartup(), WithName("slow-task"))
 	require.NoError(t, err)
 	// The task without a name runs as a scheduled run, and exits soon once ctx is done
 	// 没有名称的任务按定时触发执行，ctx 取消后很快退出

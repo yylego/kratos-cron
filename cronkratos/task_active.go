@@ -23,7 +23,11 @@ type activeRun struct {
 // wrapActive 登记每次执行，供 Stop 报出它在等待的任务。
 func (s *Server) wrapActive(spec, name string, cmd func()) func() {
 	return func() {
-		run := &activeRun{spec: spec, name: name, started: time.Now()}
+		run := &activeRun{
+			spec:    spec,
+			name:    name,
+			started: time.Now(),
+		}
 		s.activeMutex.Lock()
 		s.active[run] = struct{}{}
 		s.activeMutex.Unlock()
@@ -33,7 +37,17 @@ func (s *Server) wrapActive(spec, name string, cmd func()) func() {
 			stopping, count := s.stopping, len(s.active)
 			s.activeMutex.Unlock()
 			if stopping {
-				s.slog.Info("cron task exited", "spec", spec, "name", name, "elapsed", time.Since(run.started), "remaining", count)
+				s.slog.Info(
+					"cron task exited",
+					"spec",
+					spec,
+					"name",
+					name,
+					"elapsed",
+					time.Since(run.started),
+					"remaining",
+					count,
+				)
 			}
 		}()
 		cmd()

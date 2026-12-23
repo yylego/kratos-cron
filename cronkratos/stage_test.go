@@ -11,7 +11,9 @@ import (
 	"github.com/yylego/kratos-cron/cronkratos"
 )
 
-type countLock struct{ held int }
+type countLock struct {
+	held int
+}
 
 func (m *countLock) Lock()   { m.held++ }
 func (m *countLock) Unlock() { m.held-- }

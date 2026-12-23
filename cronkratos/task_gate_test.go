@@ -87,7 +87,7 @@ func TestTaskGateStartupAndSchedule(t *testing.T) {
 			close(entered)
 			<-release
 		}
-	}, DoOnStartup(), SkipIfRunning(), WithName("sample"))
+	}, WithOnStartup(), SkipIfRunning(), WithName("sample"))
 	require.NoError(t, err)
 	go func() { srv.startupRuns[0](); close(done) }()
 	select {
@@ -115,10 +115,88 @@ func TestTaskGateStartupAndSchedule(t *testing.T) {
 	require.EqualValues(t, 3, calls.Load())
 }
 
+// dueOnce is a schedule with one due time, which the cron loop fires at once since it is past
+// dueOnce 是只有一个应跑时间的时间表；这个时间已过，cron 循环会立刻触发
+type dueOnce struct {
+	due    time.Time
+	served atomic.Bool
+}
+
+func (s *dueOnce) Next(time.Time) time.Time {
+	if s.served.Swap(true) {
+		return time.Time{}
+	}
+	return s.due
+}
+
+func (s *dueOnce) Parse(string) (cron.Schedule, error) {
+	return s, nil
+}
+
+// TestSkipOverdueRun checks a run long past its due time is dropped and logged
+// TestSkipOverdueRun 检查早已过了应跑时间的执行被丢掉并记日志
+func TestSkipOverdueRun(t *testing.T) {
+	logger, logs := newStableLogs()
+	c := cron.New(cron.WithParser(&dueOnce{
+		due: time.Date(
+			2000,
+			1,
+			1,
+			0,
+			0,
+			0,
+			0,
+			time.UTC,
+		),
+	}))
+	srv := NewServer(c, logger)
+	var calls atomic.Int32
+	_, err := srv.AddFunc("past", func(context.Context, *Stage) { calls.Add(1) }, SkipIfOverdue(), WithName("sample"))
+	require.NoError(t, err)
+	require.Len(t, c.Entries(), 2) // the task and the wake check // 任务和唤醒检查
+
+	require.NoError(t, srv.Start(context.Background()))
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, srv.Stop(context.Background()))
+
+	require.Zero(t, calls.Load())
+	require.Equal(t, `level=INFO msg="cron starting"
+level=INFO msg="cron overdue task skipped" spec=past name=sample due=2000-01-01T00:00:00.000Z late=DURATION
+level=INFO msg="cron stopping" active=[]
+level=INFO msg="cron context cancelled" waited=DURATION active=[]
+level=INFO msg="cron shutdown complete" waited=DURATION
+`, logs.String())
+}
+
+// TestTaskGateServerOption checks SkipIfRunning in NewServer gives each task its own gate
+// TestTaskGateServerOption 检查 SkipIfRunning 传给 NewServer 后，每个任务各有门控
+func TestTaskGateServerOption(t *testing.T) {
+	c := cron.New()
+	srv := NewServer(c, slog.New(slog.NewTextHandler(io.Discard, nil)), SkipIfRunning())
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	id, err := srv.AddFunc("0 0 * * *", func(context.Context, *Stage) {
+		calls.Add(1)
+		entered <- struct{}{}
+		<-release
+	})
+	require.NoError(t, err)
+	var runs sync.WaitGroup
+	runs.Go(c.Entry(id).Job.Run)
+	<-entered
+	c.Entry(id).Job.Run() // skipped, so it returns at once // 被跳过，立即返回
+	nextID, err := srv.AddFunc("0 0 * * *", func(context.Context, *Stage) { calls.Add(1) })
+	require.NoError(t, err)
+	c.Entry(nextID).Job.Run()
+	require.EqualValues(t, 2, calls.Load())
+	close(release)
+	runs.Wait()
+}
+
 func TestTaskGatePanicRelease(t *testing.T) {
 	logger, logs := newStableLogs()
 	c := cron.New()
-	srv := NewServer(c, logger, WithRecover())
+	srv := NewServer(c, logger, Recoverable())
 	var calls int
 	id, err := srv.AddFunc("0 0 * * *", func(context.Context, *Stage) {
 		calls++

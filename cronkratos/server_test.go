@@ -15,20 +15,18 @@ import (
 	"github.com/yylego/rese"
 )
 
-// TestBasicTwoTasks runs the most common scenario: two cron tasks side—side,
-// one with DoOnStartup and one without, verifying both fire as expected
+// TestBasicTwoTasks runs the most common scenario: two cron tasks at once,
+// one with WithOnStartup and one without, verifying both fire as expected
 //
-// TestBasicTwoTasks 跑最常见场景:两个 cron 任务并存,一个带 DoOnStartup 一个不带,验证都按预期触发
+// TestBasicTwoTasks 跑最常见场景:两个 cron 任务并存,一个带 WithOnStartup 一个不带,验证都按预期触发
 func TestBasicTwoTasks(t *testing.T) {
-	srv := cronkratos.NewServer(cron.New(cron.WithSeconds()), slog.Default(),
-		cronkratos.WithRecover(),
-	)
+	srv := cronkratos.NewServer(cron.New(cron.WithSeconds()), slog.Default(), cronkratos.Recoverable())
 
 	var startupCount, scheduledCount atomic.Int32
 
 	rese.C1(srv.AddFunc("* * * * * *", func(_ context.Context, _ *cronkratos.Stage) {
 		startupCount.Add(1)
-	}, cronkratos.DoOnStartup()))
+	}, cronkratos.WithOnStartup()))
 
 	rese.C1(srv.AddFunc("* * * * * *", func(_ context.Context, _ *cronkratos.Stage) {
 		scheduledCount.Add(1)
@@ -71,7 +69,7 @@ func TestStopAwaitsStepAndTask(t *testing.T) {
 				opts := []cronkratos.TaskOption{}
 				spec := "* * * * * *"
 				if startup {
-					opts = append(opts, cronkratos.DoOnStartup())
+					opts = append(opts, cronkratos.WithOnStartup())
 					spec = "0 0 0 1 1 *"
 				}
 				_, err := srv.AddFunc(spec, func(ctx context.Context, stage *cronkratos.Stage) {
@@ -123,7 +121,7 @@ func TestStopAwaitsStepAndTask(t *testing.T) {
 }
 
 // TestStageCoordinatesShutdown verifies the three-step clean shutdown -
-// Stage.Do holds the read-lock so Stop waits—fn returns before cancelling ctx
+// Stage.Do holds the read-lock, so Stop waits on fn to return and then cancels ctx
 //
 // TestStageCoordinatesShutdown 验证三步优雅关停 — Stage.Do 持读锁,Stop 等 fn 返回才 cancel ctx
 func TestStageCoordinatesShutdown(t *testing.T) {
@@ -200,15 +198,13 @@ func TestStageNestedDoNoDeadlock(t *testing.T) {
 	require.Equal(t, int32(1), nestedRan.Load())
 }
 
-// TestServerPanicCatch verifies WithRecover() catches panics from each
+// TestServerPanicCatch verifies Recoverable() in NewServer catches panics from each
 // task added via AddFunc, so panicking tasks do not crash the process
 // and the cron schedule keeps firing
 //
-// TestServerPanicCatch 验证 WithRecover() 兜住所有 task 的 panic,进程不崩,调度照常
+// TestServerPanicCatch 验证传给 NewServer 的 Recoverable() 兜住所有 task 的 panic,进程不崩,调度照常
 func TestServerPanicCatch(t *testing.T) {
-	srv := cronkratos.NewServer(cron.New(cron.WithSeconds()), slog.Default(),
-		cronkratos.WithRecover(),
-	)
+	srv := cronkratos.NewServer(cron.New(cron.WithSeconds()), slog.Default(), cronkratos.Recoverable())
 
 	var fired atomic.Int32
 	rese.C1(srv.AddFunc("* * * * * *", func(_ context.Context, _ *cronkratos.Stage) {

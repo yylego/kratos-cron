@@ -28,9 +28,10 @@ Cron task integration with the Kratos framework. Wraps `robfig/cron` as a Kratos
 - 🕐 **Kratos transport.Server** — Plug a cron schedule inline into `kratos.New(kratos.Server(...))`
 - 🛡️ **Shutdown coordination** — Stops scheduling, finishes protected steps, cancels ctx, then awaits task completion
 - ⚡ **Protected sections** — `Stage.Do` holds a read-lock against shutdown cancellation
-- 🚀 **Run-once-at-startup** — Task-scope `DoOnStartup()` option, no separate boot hook needed
-- 🛟 **Opt-in panic catch** — Task-scope `Recoverable()` / service-side `WithRecover()`
+- 🚀 **Run-once-at-startup** — Task-scope `WithOnStartup()` option, no separate boot hook needed
+- 🛟 **Opt-in panic catch** — `Recoverable()`, at task scope / service scope
 - 🔁 **Nested-Do deadlock-safe** — Nested `stage.Do` calls auto-detect the holding ctx and skip re-locking
+- 💤 **Machine sleep** — `WithWakeCheck` catches up on missed runs, `SkipIfOverdue` drops them
 - 📦 **Compact surface** — Lifecycle methods plus opt-in task settings
 
 ## Installation
@@ -63,13 +64,13 @@ func main() {
 	)
 
 	applog := log.NewLogger(log.NewHandler())
-	srv := cronkratos.NewServer(c, applog, cronkratos.WithRecover())
+	srv := cronkratos.NewServer(c, applog, cronkratos.Recoverable())
 
 	rese.C1(srv.AddFunc("0 0 2 * * *", func(ctx context.Context, stage *cronkratos.Stage) {
 		stage.Do(ctx, func(ctx context.Context) {
 			// business logic — protected against shutdown cancellation
 		})
-	}, cronkratos.DoOnStartup()))
+	}, cronkratos.WithOnStartup()))
 
 	app := kratos.New(kratos.Server(srv))
 	must.Done(app.Run())
@@ -78,7 +79,7 @@ func main() {
 
 ## Usage
 
-### 1. Bind a scheduled task
+### Bind a scheduled task
 
 ```go
 srv.AddFunc("0 */5 * * * *", func(ctx context.Context, stage *cronkratos.Stage) {
@@ -88,15 +89,21 @@ srv.AddFunc("0 */5 * * * *", func(ctx context.Context, stage *cronkratos.Stage) 
 
 The `cmd` signature is `func(ctx context.Context, stage *Stage)`. The Server injects its own ctx (cancelled on Stop) plus a shared `*Stage` instance.
 
-### 2. Run the task once at startup
+### Run the task once at startup
 
 ```go
-srv.AddFunc("0 0 2 * * *", fn, cronkratos.DoOnStartup())
+srv.AddFunc("0 0 2 * * *", fn, cronkratos.WithOnStartup())
 ```
 
-`fn` runs on the cron schedule **and** once in a goroutine when `Server.Start()` is called. Apt when a 2am sweep task should also drain unfinished work on each boot.
+`fn` runs on the cron schedule **and** once in a goroutine when `Server.Start()` is called. Suits a case where a 2am sweep task should also drain unfinished work on each boot.
 
-### 3. Panic catch
+The same option works in `NewServer`, covering each task, so each restart runs the whole set:
+
+```go
+srv := cronkratos.NewServer(c, slog, cronkratos.WithOnStartup())
+```
+
+### Panic catch
 
 Catch is opt-in (matching Kratos gRPC/HTTP convention). Two ways:
 
@@ -105,20 +112,34 @@ Catch is opt-in (matching Kratos gRPC/HTTP convention). Two ways:
 srv.AddFunc(spec, fn, cronkratos.Recoverable())
 
 // Service-side — wrap each task added through this Server
-srv := cronkratos.NewServer(c, slog, cronkratos.WithRecover())
+srv := cronkratos.NewServer(c, slog, cronkratos.Recoverable())
 ```
 
-The two compose with **OR** semantics: one flag is enough. A task with no flag set runs raw — panics propagate as standard.
+One of the two is enough. A task with no such option runs raw — panics propagate as standard.
 
 `WithName("sync-data")` adds a business name to panic and skip logs. Caught panics include a stack trace.
-`SkipIfRunning()` skips overlapping runs of the same registration within one process, including `DoOnStartup()` runs. It logs the elapsed time of active work and releases the gate on return / panic. Active work continues unchanged. Separate registrations remain independent even with matching names; this is not a distributed lock. Work launched in a separate goroutine must be awaited inside the task to remain within the gate.
-Both options are opt-in. Skipped runs are not queued / replayed. Direct HTTP calls bypass this gate; put shared exclusion in the common business function when needed. The gate remains occupied throughout execution; `SkipIfRunning()` imposes no timeout and does not stop active work.
+`SkipIfRunning()` skips overlapping runs of the same registration within one process, including `WithOnStartup()` runs. It logs the elapsed time of active work and releases the gate on return / panic. Active work continues unchanged. Separate registrations remain independent even with matching names; this is not a distributed lock. Work launched in a separate goroutine must be awaited inside the task to remain within the gate.
+`SkipIfRunning()` works in `NewServer` too, giving each task its own gate. Both options are opt-in. Skipped runs are not queued / replayed. Direct HTTP calls bypass this gate; put shared exclusion in the common business function when needed. The gate remains occupied throughout execution; `SkipIfRunning()` imposes no timeout and does not stop active work.
 
 ```go
 rese.C1(srv.AddFunc(spec, fn, cronkratos.WithName("sync-data"), cronkratos.SkipIfRunning(), cronkratos.Recoverable()))
 ```
 
-### 4. Clean shutdown coordination — `Stage.Do`
+### Runs missed in machine sleep — `WithWakeCheck`
+
+```go
+srv := cronkratos.NewServer(c, slog, cronkratos.WithWakeCheck(time.Minute))
+```
+
+A run missed while the machine slept fires once the machine wakes, with no limit on lateness. Without this option it can be hours late; with it, within one period. The period is in whole seconds, at least one; zero (the default) means off. To drop missed runs instead, use `SkipIfOverdue()`: a run more than one minute late is logged and skipped. It works in `AddFunc` (that task) and in `NewServer` (each task):
+
+```go
+srv.AddFunc(spec, fn, cronkratos.SkipIfOverdue())
+```
+
+A task on a one-minute period, and a task on a shorter one, is not dropped, since the latest due time is within the minute. `SkipIfOverdue()` adds a 30-second wake check when `WithWakeCheck` has not set one within 30 seconds: the cron countdown pauses in machine sleep, and a run due once the machine wakes up must not be dropped as overdue.
+
+### Clean shutdown coordination — `Stage.Do`
 
 Wrap hot sections with `stage.Do(ctx, fn)`:
 
@@ -137,13 +158,13 @@ srv.AddFunc(spec, func(ctx context.Context, stage *cronkratos.Stage) {
 })
 ```
 
-`stage.Do` holds the Server's read-lock during `fn`. `Server.Stop()` acquires the write lock before cancelling its context, so active protected sections finish first. Once `ctx` is done, `stage.Do` skips `fn` and returns `false`: it checks before locking and again on acquiring the lock, since a call queued behind `Stop` gets the lock right as the context is cancelled. It returns `true` when `fn` ran. A derived context can still expire while `fn` runs, so long callbacks check `ctx.Err()` themselves.
+`stage.Do` holds the Server's read-lock during `fn`. `Server.Stop()` acquires the write lock before cancelling its context, so active protected sections finish first. Once `ctx` is done, `stage.Do` skips `fn` and returns `false`: it checks before locking and again on acquiring the lock, since an invocation queued behind `Stop` gets the lock right as the context is cancelled. It returns `true` when `fn` ran. A derived context can expire during `fn`, so long callbacks check `ctx.Err()` themselves.
 
 `Stop` awaits active protected steps before cancelling the task context, then awaits task completion. Check cancellation between steps and use cancellable waits: `cronkratos.SleepContext(ctx, d)` returns `ctx.Err()` as soon as the context is cancelled. Use it between `stage.Do` steps; a wait inside a protected step holds up shutdown to its end. The supplied stop deadline does not end this wait; a task that remains active prevents shutdown. Tasks must not invoke `Stop` on the instance that runs them, and must join spawned goroutines before returning.
 
 Holding tags distinguish each `Stage`. Use the derived context within synchronous nested invocations while the enclosing callback remains active. Do not retain it beyond that scope; do not pass it to independent goroutines.
 
-### 5. Nested `stage.Do` is safe
+### Nested `stage.Do` is safe
 
 Aid functions can invoke `stage.Do` again — as long as `ctx` flows through the invocation chain, the nested invocation detects the holding tag on `ctx` and skips re-locking, avoiding the classic `RWMutex` reentrance deadlock with a concurrent `Lock()`:
 
@@ -153,7 +174,7 @@ stage.Do(ctx, func(ctx context.Context) {
 })
 ```
 
-### 6. On-demand paths (`NonStage`)
+### On-demand paths (`NonStage`)
 
 When the same business method is invoked outside the cron schedule (e.g. an RPC endpoint that runs the job on demand), the invoking code has no `*Stage` to pass in. Use `cronkratos.NonStage()` to get a no-op Stage — the business method's signature stays clean (`*Stage` is non-nil), and the on-demand path skips shutdown coordination on purpose:
 
@@ -165,7 +186,7 @@ func (s *Service) RunSomething(ctx context.Context) error {
 
 When advanced cases need a custom `sync.Locker`, use `cronkratos.NewStage(customLock)` — the same approach `Server` uses inside.
 
-### 7. Plug into Kratos
+### Plug into Kratos
 
 `*Server` implements `transport.Server` inline:
 
@@ -192,7 +213,7 @@ This package tracks startup tasks and awaits them on shutdown alongside schedule
 
 The write lock prevents shutdown cancellation during an active protected section. It cannot undo existing cancellation and does not suppress deadlines on derived contexts.
 
-While waiting, `Stop` logs the active runs (the `WithName` name, else the spec, plus elapsed time) at the start (`cron stopping`), after cancellation (`cron context cancelled`), on each run exit (`cron task exited`) and every 2 seconds (`cron awaiting tasks`); `cron shutdown complete` carries the total wait. When a process supervisor force-kills the service, the last lines show which task held up shutdown.
+While waiting, `Stop` logs the active runs (the `WithName` name, else the spec, plus elapsed time) at the start (`cron stopping`), on context cancellation (`cron context cancelled`), on each run exit (`cron task exited`) and at 2-second intervals (`cron awaiting tasks`); `cron shutdown complete` carries the elapsed shutdown time. If the service is forced to stop, the last lines show which task held up shutdown.
 
 ### Stage.Do — picked instead of a raw mutex
 
@@ -203,14 +224,14 @@ Two reasons:
 
 ### Details `cronkratos` Takes Off the Business Side
 
-| Underlying concern                         | Handled in here                                        |
-| ------------------------------------------ | ------------------------------------------------------ |
-| Task panic and skip logs                   | Written through the supplied `*slog.Logger`            |
-| `cron.WithChain(cron.Recover(...))` wiring | Replaced via `Recoverable()` / `WithRecover()` options |
-| `defer recover()` boilerplate              | Done via `wrapRecoverable` when one flag is set        |
-| `sync.RWMutex` + `RLocker` plumbing        | Encapsulated in `Stage.Do`                             |
-| `context.WithCancel` lifetime              | Created in `NewServer`, cancelled in `Stop`            |
-| Run-once-at-boot bookkeeping               | Driven via `DoOnStartup()` option                      |
+| Underlying concern                         | Handled in here                                 |
+| ------------------------------------------ | ----------------------------------------------- |
+| Task panic and skip logs                   | Written through the supplied `*slog.Logger`     |
+| `cron.WithChain(cron.Recover(...))` wiring | Replaced via the `Recoverable()` option         |
+| `defer recover()` boilerplate              | Done via `wrapRecoverable` when one flag is set |
+| `sync.RWMutex` + `RLocker` plumbing        | Encapsulated in `Stage.Do`                      |
+| `context.WithCancel` lifetime              | Created in `NewServer`, cancelled in `Stop`     |
+| Run-once-at-boot bookkeeping               | Driven via `WithOnStartup()` option             |
 
 The underlying cron instance retains its own logging configuration; this package leaves `cron.Logger` unchanged.
 
@@ -253,11 +274,11 @@ New code contributions, follow this process:
 2. **Clone**: Clone the forked project (`git clone https://github.com/yourname/repo-name.git`).
 3. **Navigate**: Navigate to the cloned project (`cd repo-name`)
 4. **Branch**: Create a feature branch (`git checkout -b feature/xxx`).
-5. **Code**: Implement the changes with comprehensive tests
+5. **Code**: Implement the changes, with tests on the main use cases
 6. **Testing**: (Golang project) Ensure tests pass (`go test ./...`) and follow Go code style conventions
 7. **Documentation**: Update documentation to support client-facing changes
 8. **Stage**: Stage changes (`git add .`)
-9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`) ensuring backward compatible code
+9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`)
 10. **Push**: Push to the branch (`git push origin feature/xxx`).
 11. **PR**: Open a merge request on GitHub (on the GitHub webpage) with detailed description.
 

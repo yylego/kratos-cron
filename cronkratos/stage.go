@@ -25,10 +25,12 @@ type Stage struct {
 // Server 内部用 NewStage(mutex.RLocker()); 手动触发等不参与协调的路径请用 NonStage
 // 同一把锁的嵌套调用应复用同一个 Stage，不复制或另建包装。
 func NewStage(rmu sync.Locker) *Stage {
-	return &Stage{rmu: rmu}
+	return &Stage{
+		rmu: rmu,
+	}
 }
 
-// NonStage returns a Stage with no-op lock semantics — apt on on-demand
+// NonStage returns a Stage with no-op lock semantics. It suits on-demand
 // paths that bypass cron Server's shutdown coordination, where the business
 // method's signature requires *Stage but locking is not needed.
 //
@@ -52,7 +54,9 @@ func (*noopMutex) Unlock() {}
 //
 // stageHoldingTag 标记 ctx 在当前调用链上已持有 Stage 读锁
 // Do 用它识别嵌套调用，跳过重复加锁，避免与并发 Stop 相互等待
-type stageHoldingTag struct{ stage *Stage }
+type stageHoldingTag struct {
+	stage *Stage
+}
 
 // Do acquires the read-lock when ctx is fresh, runs fn, then releases. When the
 // supplied ctx has this Stage's "holding" tag (from an active enclosing Do on the same
@@ -67,7 +71,7 @@ type stageHoldingTag struct{ stage *Stage }
 // Pass the tagged ctx through synchronous nested calls while the enclosing Do remains active.
 // Do not retain this ctx beyond that scope; do not pass it to independent goroutines.
 //
-// Do 检测 ctx 上的"持锁中"标记:首次调用加读锁并把标记注入 ctx 传给 fn;
+// Do 检测 ctx 上的"持锁中"标记:首次调用加读锁并在 ctx 中注入标记后传给 fn;
 // 同一个 Stage 同步嵌套时，ctx 已有对应标记，直接执行 fn 不再加锁。
 // Stop() 拿写锁会等 fn 返回，避免关停流程在关键段中途取消上下文。
 // ctx 已结束时 Do 不执行 fn 并返回 false：加锁前查一次，拿到锁后再查一次——
@@ -121,26 +125,28 @@ type stageHoldingTag struct{ stage *Stage }
 // Lock(), Lock() waits on outermost RLock — deadlock loop. The ctx-tag
 // lets nested Do skip re-locking, sidestepping this trap.
 //
-// 这个机制要解决的问题:sync.RWMutex.RLock 不可重入 — 当并发的 Stop 已经在等
+// 这个机制要解决的问题:sync.RWMutex.RLock 不支持重入操作 — 当并发的 Stop 已经在等
 // Lock() 时, 同一 goroutine 第二次 RLock 会被这个 pending Lock() 顶住
 // (RWMutex 防写锁饥饿的机制). 外层 RLock 等 fn, fn 等内层 RLock,
 // 内层 RLock 等 Lock(), Lock() 等外层 RLock — 循环等待
 // ctx 标记让内层 Do 跳过加锁,直接绕开这个陷阱
 //
 // Panic: Do does not recover panics raised inside fn. Such panics propagate out of Do and cmd, where
-// Server's Recoverable() / WithRecover() catches them in one place, the same stance as
+// Recoverable() catches them in one place, the same stance as
 // sync.Mutex / sync.RWMutex. The deferred Unlock runs during the unwind too, so the read-lock
 // is not leaked; the code past stage.Do does not run, so a panic cannot pass as a success.
 // Use defer recover inside fn to handle panics as values.
 //
-// panic:Do 不替 fn 兜 panic，panic 会传出 Do 和 cmd，由 Server 的 Recoverable() / WithRecover()
+// panic:Do 不替 fn 兜 panic，panic 会传出 Do 和 cmd，由 Recoverable()
 // 统一兜住，跟 sync.Mutex / sync.RWMutex 的立场一样。栈展开时 defer 的 Unlock 照常执行，读锁不会泄漏；
 // stage.Do 后面的代码不会执行，panic 不会被当成成功。想把 panic 当值处理，就在 fn 里自己 defer recover。
 func (s *Stage) Do(ctx context.Context, fn func(ctx context.Context)) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	tag := stageHoldingTag{stage: s}
+	tag := stageHoldingTag{
+		stage: s,
+	}
 	if ctx.Value(tag) != nil {
 		fn(ctx)
 		return true
@@ -159,7 +165,7 @@ func (s *Stage) Do(ctx context.Context, fn func(ctx context.Context)) bool {
 // cancelling ctx, so a sleep there holds up shutdown to its end.
 //
 // SleepContext 等待 d 后返回 nil；ctx 结束时立即返回 ctx.Err()。
-// 放在两次 Stage.Do 之间调用：Do 内部的等待会让 Stop 一直等到它结束才取消 ctx。
+// 在两次 Stage.Do 调用的间隔中使用：Do 内部的等待会让 Stop 一直等到它结束才取消 ctx。
 func SleepContext(ctx context.Context, d time.Duration) error {
 	if cause := ctx.Err(); cause != nil {
 		return cause
